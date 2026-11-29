@@ -71,6 +71,58 @@ object Ftms {
         return BikeData(speed, avgSpeed, cadence, avgCadence, distance, resistance, power, avgPower, kcal, heart, elapsed, remaining)
     }
 
+    // --- Treadmill Data (0x2ACD) ---
+
+    /** A reading from a treadmill. Absent fields are null (the treadmill did not send them). */
+    data class TreadmillData(
+        val speedKph: Double? = null,
+        val averageSpeedKph: Double? = null,
+        val distanceMeters: Int? = null,
+        val inclinationPercent: Double? = null,
+        val rampAngleDegree: Double? = null,
+        val totalKcal: Int? = null,
+        val heartRateBpm: Int? = null,
+        val elapsedSeconds: Int? = null,
+        val remainingSeconds: Int? = null,
+    )
+
+    /** Parse a Treadmill Data notification (0x2ACD); null if too short for what its flags promise. */
+    fun parseTreadmillData(bytes: ByteArray): TreadmillData? {
+        if (bytes.size < 2) return null
+        val r = Reader(bytes)
+        val flags = r.u16() ?: return null
+        fun has(bit: Int) = flags and (1 shl bit) != 0
+
+        // Bit 0: 0 = Instantaneous Speed Present (0.01 km/h)
+        val speed = if (!has(0)) (r.u16() ?: return null) * 0.01 else null
+        val avgSpeed = if (has(1)) (r.u16() ?: return null) * 0.01 else null
+        val distance = if (has(2)) r.u24() ?: return null else null
+        var inclination: Double? = null
+        var rampAngle: Double? = null
+        if (has(3)) {
+            inclination = (r.s16() ?: return null) * 0.1
+            rampAngle = (r.s16() ?: return null) * 0.1
+        }
+        if (has(4)) {
+            r.u16() ?: return null // Pos elevation gain
+            r.u16() ?: return null // Neg elevation gain
+        }
+        if (has(5)) r.u8() ?: return null // Instantaneous pace
+        if (has(6)) r.u8() ?: return null // Average pace
+        var kcal: Int? = null
+        if (has(7)) {
+            kcal = r.u16() ?: return null
+            r.u16() ?: return null // per hour
+            r.u8() ?: return null  // per minute
+        }
+        val heart = if (has(8)) r.u8() ?: return null else null
+        if (has(9)) r.u8() ?: return null // metabolic equivalent
+        val elapsed = if (has(10)) r.u16() ?: return null else null
+        val remaining = if (has(11)) r.u16() ?: return null else null
+
+        return TreadmillData(speed, avgSpeed, distance, inclination, rampAngle, kcal, heart, elapsed, remaining)
+    }
+
     // --- Feature (0x2ACC) and the supported ranges ---
 
     /** What the machine can report and what it lets a client set. */

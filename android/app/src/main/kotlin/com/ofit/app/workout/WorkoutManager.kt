@@ -32,6 +32,7 @@ class WorkoutManager(
     session: Session,
     limitsProvider: () -> SafetyLimits,
     private val onMessage: (String?) -> Unit,
+    machineSinkOverride: WorkoutCommandSink? = null,
 ) {
 
     private val appContext = context.applicationContext
@@ -65,7 +66,7 @@ class WorkoutManager(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /** The sink that drives the real machine. */
-    private val machineSink = SessionWorkoutSink(session)
+    private val machineSink = machineSinkOverride ?: SessionWorkoutSink(session)
 
     /** The sink that drives nothing, for a preview. */
     private val previewSink = PreviewWorkoutSink()

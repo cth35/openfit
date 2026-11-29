@@ -47,13 +47,15 @@ import kotlinx.coroutines.flow.flowOf
  */
 class Scanner(private val context: Context) {
 
-    /** A treadmill seen during a scan. */
+    /** A treadmill or bike seen during a scan. */
     data class Device(
         val name: String,
         val address: String,
         val rssi: Int,
         /** Whether the name looks like an iFit console. */
         val isConsole: Boolean = false,
+        /** Whether the device exposes FTMS (Fitness Machine Service, 0x1826). */
+        val isFtms: Boolean = false,
     )
 
     /** Whether the device has the Bluetooth permissions it needs. */
@@ -103,7 +105,10 @@ class Scanner(private val context: Context) {
                     val name = runCatching { device.name }.getOrNull()
                         ?: runCatching { result.scanRecord?.deviceName }.getOrNull()
                         ?: UNNAMED
-                    trySend(deviceOf(name, device.address, result.rssi))
+                    val hasFtms = result.scanRecord?.serviceUuids?.any {
+                        it.uuid.toString().contains("1826", ignoreCase = true)
+                    } == true
+                    trySend(deviceOf(name, device.address, result.rssi, hasFtms))
                 }
             }
 
@@ -172,11 +177,12 @@ class Scanner(private val context: Context) {
         }
     }
 
-    private fun deviceOf(name: String, address: String, rssi: Int) = Device(
+    private fun deviceOf(name: String, address: String, rssi: Int, isFtms: Boolean = false) = Device(
         name = name,
         address = address,
         rssi = rssi,
-        isConsole = Gatt.looksLikeConsole(name),
+        isConsole = Gatt.looksLikeConsole(name) || isFtms,
+        isFtms = isFtms,
     )
 
     /**

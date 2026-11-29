@@ -37,6 +37,10 @@ data class TreadmillState(
     val deviceInfo: DeviceInfo? = null,
     val unlockDescription: String? = null,
     val lastError: String? = null,
+    val cadenceRpm: Double? = null,
+    val powerWatts: Int? = null,
+    val resistanceLevel: Int? = null,
+    val isFtms: Boolean = false,
 ) {
     /** True only when the machine is genuinely running a workout we are driving. */
     val isRunning: Boolean

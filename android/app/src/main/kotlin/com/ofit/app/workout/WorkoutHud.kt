@@ -780,6 +780,9 @@ private fun HudTopBar(
                     label = "avg bpm" + (heartSummary?.maxBpm?.let { " · max $it" } ?: ""),
                     icon = Icons.Filled.Favorite,
                 )
+                HudStat.CADENCE -> HudTileData(state.cadenceRpm?.let { "%.0f".format(it) } ?: "--", "RPM", Icons.Filled.Speed)
+                HudStat.POWER -> HudTileData(state.powerWatts?.let { "$it" } ?: "--", "Watts", Icons.Filled.Speed)
+                HudStat.RESISTANCE -> HudTileData(state.resistanceLevel?.let { "$it" } ?: "--", "Resistance", Icons.Filled.Landscape)
             }
 
             // Tapping a tile opens the picker under it (R3): swap it for another stat, or remove it.

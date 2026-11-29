@@ -53,6 +53,9 @@ class TreadmillController(context: Context) {
     val scanner = Scanner(appContext)
 
     private val transport = BleTransport(appContext)
+    private val ftmsTransport = com.ofit.transport.BleFtmsTransport(appContext)
+    private var isConnectedFtms = false
+    private var ftmsNotificationJob: kotlinx.coroutines.Job? = null
 
     /** The current machine state. */
     val holder = TreadmillStateHolder()
@@ -89,12 +92,144 @@ class TreadmillController(context: Context) {
         log = log,
     )
 
+    private fun ensureFtmsNotifications(forceRestart: Boolean = false) {
+        if (!forceRestart && ftmsNotificationJob?.isActive == true) return
+        ftmsNotificationJob?.cancel()
+        ftmsNotificationJob = scope.launch {
+            ftmsTransport.notifications.collect { bytes ->
+                val treadmillData = com.ofit.protocol.Ftms.parseTreadmillData(bytes)
+                if (treadmillData != null) {
+                    holder.update { state ->
+                        state.copy(
+                            actualSpeedKph = treadmillData.speedKph ?: state.actualSpeedKph,
+                            targetSpeedKph = treadmillData.speedKph ?: state.targetSpeedKph,
+                            actualInclinePercent = treadmillData.inclinationPercent ?: state.actualInclinePercent,
+                            targetInclinePercent = treadmillData.inclinationPercent ?: state.targetInclinePercent,
+                            distanceMeters = treadmillData.distanceMeters?.toLong() ?: state.distanceMeters,
+                            elapsedSeconds = treadmillData.elapsedSeconds?.toLong() ?: state.elapsedSeconds,
+                            calories = treadmillData.totalKcal?.toDouble() ?: state.calories,
+                            heartRateBpm = treadmillData.heartRateBpm ?: state.heartRateBpm,
+                        )
+                    }
+                } else {
+                    val bikeData = com.ofit.protocol.Ftms.parseBikeData(bytes)
+                    if (bikeData != null) {
+                        holder.update { state ->
+                            state.copy(
+                                actualSpeedKph = bikeData.speedKph ?: state.actualSpeedKph,
+                                targetSpeedKph = bikeData.speedKph ?: state.targetSpeedKph,
+                                cadenceRpm = bikeData.cadenceRpm,
+                                powerWatts = bikeData.powerWatts,
+                                resistanceLevel = bikeData.resistanceLevel,
+                                distanceMeters = bikeData.distanceMeters?.toLong() ?: state.distanceMeters,
+                                elapsedSeconds = bikeData.elapsedSeconds?.toLong() ?: state.elapsedSeconds,
+                                calories = bikeData.totalKcal?.toDouble() ?: state.calories,
+                                heartRateBpm = bikeData.heartRateBpm ?: state.heartRateBpm,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private val ftmsSink = object : com.ofit.protocol.WorkoutCommandSink {
+        private var paused = false
+
+        override suspend fun startWorkout(speedKph: Double, inclinePercent: Double): Boolean {
+            if (isConnectedFtms) {
+                ensureFtmsNotifications()
+                android.util.Log.i("ofit-ftms", "startWorkout: speed=$speedKph incline=$inclinePercent")
+                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.requestControl()) }
+                    .onFailure { android.util.Log.w("ofit-ftms", "requestControl failed (ignored): ${it.message}") }
+                delay(150)
+
+                val startResult = runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.start()) }
+                android.util.Log.i("ofit-ftms", "start result: ${startResult.isSuccess}")
+                delay(300)
+
+                if (speedKph > 0.0) {
+                    runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetSpeed(speedKph)) }
+                        .onFailure { android.util.Log.w("ofit-ftms", "setTargetSpeed failed: ${it.message}") }
+                    delay(150)
+                }
+
+                if (inclinePercent != 0.0) {
+                    runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetInclination(inclinePercent)) }
+                        .onFailure { android.util.Log.w("ofit-ftms", "setTargetInclination failed: ${it.message}") }
+                }
+
+                paused = false
+                return true
+            } else {
+                val started = session.start(speedKph, inclinePercent) is LimitCheck.Accepted
+                if (started) paused = false
+                return started
+            }
+        }
+
+        override suspend fun applyStep(speedKph: Double, inclinePercent: Double): Boolean {
+            if (isConnectedFtms) {
+                android.util.Log.i("ofit-ftms", "applyStep: speed=$speedKph incline=$inclinePercent paused=$paused")
+                if (speedKph == 0.0) {
+                    val ok = runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.pause()) }.isSuccess
+                    if (ok) paused = true
+                    return ok
+                }
+                if (paused) {
+                    runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.start()) }
+                    delay(300)
+                    if (speedKph > 0.0) {
+                        runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetSpeed(speedKph)) }
+                        delay(150)
+                    }
+                    if (inclinePercent != 0.0) {
+                        runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetInclination(inclinePercent)) }
+                    }
+                    paused = false
+                    return true
+                }
+                if (speedKph > 0.0) {
+                    runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetSpeed(speedKph)) }
+                    delay(150)
+                }
+                if (inclinePercent != 0.0) {
+                    runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetInclination(inclinePercent)) }
+                }
+                return true
+            } else {
+                if (speedKph == 0.0) {
+                    val ok = session.pause()
+                    if (ok) paused = true
+                    return ok
+                }
+                if (paused) {
+                    val resumed = session.start(speedKph, inclinePercent) is LimitCheck.Accepted
+                    if (resumed) paused = false
+                    return resumed
+                }
+                return session.setSpeedAndIncline(speedKph, inclinePercent) is LimitCheck.Accepted
+            }
+        }
+
+        override suspend fun stopWorkout(): Boolean {
+            paused = false
+            return if (isConnectedFtms) {
+                android.util.Log.i("ofit-ftms", "stopWorkout")
+                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.stop()) }.isSuccess
+            } else {
+                session.stop()
+            }
+        }
+    }
+
     /** The saved workout programs, and the one that is running. */
     val workouts = WorkoutManager(
         context = appContext,
         session = session,
         limitsProvider = { _limits.value },
         onMessage = { message -> _message.value = message },
+        machineSinkOverride = ftmsSink,
     )
 
     /** The people who use this tablet; each has their own settings, strap and history. */
@@ -474,58 +609,76 @@ class TreadmillController(context: Context) {
      */
     fun connect(device: Scanner.Device) {
         if (_demo.value) setDemoTreadmill(false)
-        // Any scan running now would slow or block the connect.
         stopScan()
         heart.stopScan()
         connectedAddress = device.address
+        isConnectedFtms = device.isFtms
         scope.launch {
-            // No pairing: an HCI capture of the vendor application on this console (2026-11-23)
-            // shows it never pairs. It connects, subscribes, and talks. Asking Android to pair
-            // made the console hang up.
             if (!workouts.preview.value) _message.value = "Connecting to ${device.name}."
-            runCatching { transport.connect(device.address) }
-                .onFailure { error ->
-                    // In No treadmill mode a failed background try is not news (the treadmill is
-                    // likely off); say nothing rather than leave an error on Home.
-                    _message.value = if (workouts.preview.value) null else "Could not connect: ${error.message}"
-                    holder.update { it.copy(connectionState = ConnectionState.FAILED) }
-                }
-                .onSuccess {
-                    _message.value = "Connected. Discovering the treadmill."
-                    // The console sometimes refuses the first handshake right after a previous
-                    // session ended (it answers `01 00 00 00`, seen live 2026-11-23), so it is
-                    // retried a few times before giving up.
-                    var attempt = 0
-                    var result: Result<com.ofit.protocol.DeviceInfo>
-                    while (true) {
-                        result = runCatching { session.discover() }
-                        attempt++
-                        if (result.isSuccess || attempt >= DISCOVERY_ATTEMPTS ||
-                            holder.state.value.connectionState != ConnectionState.CONNECTED
-                        ) {
-                            break
-                        }
-                        android.util.Log.i("ofit-ble", "handshake attempt $attempt failed, retrying: ${result.exceptionOrNull()?.message}")
-                        delay(DISCOVERY_RETRY_MILLIS)
+            if (device.isFtms) {
+                runCatching { ftmsTransport.connect(device.address) }
+                    .onFailure { error ->
+                        _message.value = if (workouts.preview.value) null else "Could not connect: ${error.message}"
+                        holder.update { it.copy(connectionState = ConnectionState.FAILED, isFtms = true) }
                     }
-                    result
-                        .onSuccess { info ->
-                            _message.value = if (info.serialNumber != null) {
-                                "Treadmill found. Serial ${info.serialNumber}."
-                            } else {
-                                "Treadmill found."
-                            }
-                            // Remembered, so the next start connects by itself.
-                            devicePrefs.edit()
-                                .putString(SAVED_ADDRESS, device.address)
-                                .putString(SAVED_NAME, device.name)
-                                .apply()
-                            // The connection is real now, so the foreground service can start: the
-                            // Bluetooth permission it needs has been granted by this point.
-                            TreadmillService.start(appContext)
+                    .onSuccess {
+                        _message.value = "Connected to ${device.name}."
+                        holder.update {
+                            it.copy(
+                                deviceInfo = com.ofit.protocol.DeviceInfo(),
+                                connectionState = ConnectionState.CONNECTED,
+                                readiness = MachineReadiness.ARMED,
+                                workoutMode = com.ofit.protocol.WorkoutMode.RUNNING,
+                                isFtms = true,
+                            )
                         }
-                        .onFailure { _message.value = "Connected, but discovery failed: ${it.message}" }
-                }
+                        workouts.setPreview(false)
+                        devicePrefs.edit()
+                            .putString(SAVED_ADDRESS, device.address)
+                            .putString(SAVED_NAME, device.name)
+                            .putBoolean("saved_is_ftms", true)
+                            .apply()
+                        TreadmillService.start(appContext)
+                        ensureFtmsNotifications(forceRestart = true)
+                    }
+            } else {
+                runCatching { transport.connect(device.address) }
+                    .onFailure { error ->
+                        _message.value = if (workouts.preview.value) null else "Could not connect: ${error.message}"
+                        holder.update { it.copy(connectionState = ConnectionState.FAILED) }
+                    }
+                    .onSuccess {
+                        _message.value = "Connected. Discovering the treadmill."
+                        var attempt = 0
+                        var result: Result<com.ofit.protocol.DeviceInfo>
+                        while (true) {
+                            result = runCatching { session.discover() }
+                            attempt++
+                            if (result.isSuccess || attempt >= DISCOVERY_ATTEMPTS ||
+                                holder.state.value.connectionState != ConnectionState.CONNECTED
+                            ) {
+                                break
+                            }
+                            android.util.Log.i("ofit-ble", "handshake attempt $attempt failed, retrying: ${result.exceptionOrNull()?.message}")
+                            delay(DISCOVERY_RETRY_MILLIS)
+                        }
+                        result
+                            .onSuccess { info ->
+                                _message.value = if (info.serialNumber != null) {
+                                    "Treadmill found. Serial ${info.serialNumber}."
+                                } else {
+                                    "Treadmill found."
+                                }
+                                devicePrefs.edit()
+                                    .putString(SAVED_ADDRESS, device.address)
+                                    .putString(SAVED_NAME, device.name)
+                                    .remove("saved_is_ftms")
+                                    .apply()
+                                TreadmillService.start(appContext)
+                            }
+                            .onFailure { _message.value = "Connected, but discovery failed: ${it.message}" }
+                    }
+            }
         }
     }
 
@@ -614,7 +767,8 @@ class TreadmillController(context: Context) {
     fun savedDevice(): Scanner.Device? {
         val address = devicePrefs.getString(SAVED_ADDRESS, null) ?: return null
         val name = devicePrefs.getString(SAVED_NAME, null) ?: Gatt.ADVERTISED_NAME
-        return Scanner.Device(name = name, address = address, rssi = 0, isConsole = true)
+        val isFtms = devicePrefs.getBoolean("saved_is_ftms", false)
+        return Scanner.Device(name = name, address = address, rssi = 0, isConsole = true, isFtms = isFtms)
     }
 
     private var autoConnecting = false
@@ -758,7 +912,10 @@ class TreadmillController(context: Context) {
      * remembered one first if needed. Gives up after 30 s with a message.
      */
     fun whenConnected(action: () -> Unit) {
-        val ready = { holder.state.value.connectionState == ConnectionState.CONNECTED && holder.state.value.deviceInfo != null }
+        val ready = {
+            val state = holder.state.value
+            state.connectionState == ConnectionState.CONNECTED && (state.deviceInfo != null || state.isFtms)
+        }
         if (ready()) {
             action()
             return
@@ -828,10 +985,15 @@ class TreadmillController(context: Context) {
     /** Disconnect from the treadmill. */
     fun disconnect() {
         scope.launch {
-            runCatching { session.disconnect() }
+            if (isConnectedFtms) {
+                ftmsNotificationJob?.cancel()
+                runCatching { ftmsTransport.disconnect() }
+                isConnectedFtms = false
+            } else {
+                runCatching { session.disconnect() }
+            }
             connectedAddress = null
             holder.update { it.copy(readiness = MachineReadiness.UNKNOWN) }
-            // Nothing to keep alive once the link is gone.
             TreadmillService.stop(appContext)
         }
     }
@@ -858,9 +1020,15 @@ class TreadmillController(context: Context) {
     /** Set the target speed. */
     fun setSpeed(kph: Double) {
         scope.launch {
-            when (val result = session.setSpeed(kph)) {
-                is LimitCheck.Accepted -> _message.value = null
-                is LimitCheck.Refused -> _message.value = result.reason.explanation
+            if (isConnectedFtms) {
+                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetSpeed(kph)) }
+                    .onSuccess { _message.value = null }
+                    .onFailure { _message.value = "Command failed: ${it.message}" }
+            } else {
+                when (val result = session.setSpeed(kph)) {
+                    is LimitCheck.Accepted -> _message.value = null
+                    is LimitCheck.Refused -> _message.value = result.reason.explanation
+                }
             }
         }
     }
@@ -868,11 +1036,16 @@ class TreadmillController(context: Context) {
     /** Set the target incline. */
     fun setIncline(percent: Double) {
         scope.launch {
-            val result = session.setIncline(percent)
-            android.util.Log.i("ofit-ble", "setIncline($percent): $result")
-            when (result) {
-                is LimitCheck.Accepted -> _message.value = null
-                is LimitCheck.Refused -> _message.value = result.reason.explanation
+            if (isConnectedFtms) {
+                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetInclination(percent)) }
+                    .onSuccess { _message.value = null }
+                    .onFailure { _message.value = "Command failed: ${it.message}" }
+            } else {
+                val result = session.setIncline(percent)
+                when (result) {
+                    is LimitCheck.Accepted -> _message.value = null
+                    is LimitCheck.Refused -> _message.value = result.reason.explanation
+                }
             }
         }
     }
@@ -880,11 +1053,16 @@ class TreadmillController(context: Context) {
     /** Start a workout. */
     fun startWorkout(speedKph: Double, inclinePercent: Double) {
         scope.launch {
-            val result = session.start(speedKph, inclinePercent)
-            android.util.Log.i("ofit-ble", "start($speedKph, $inclinePercent): $result limits=${_limits.value}")
-            when (result) {
-                is LimitCheck.Accepted -> _message.value = null
-                is LimitCheck.Refused -> _message.value = result.reason.explanation
+            if (isConnectedFtms) {
+                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.start()) }
+                    .onSuccess { _message.value = null }
+                    .onFailure { _message.value = "Could not start workout: ${it.message}" }
+            } else {
+                val result = session.start(speedKph, inclinePercent)
+                when (result) {
+                    is LimitCheck.Accepted -> _message.value = null
+                    is LimitCheck.Refused -> _message.value = result.reason.explanation
+                }
             }
         }
     }
@@ -896,19 +1074,23 @@ class TreadmillController(context: Context) {
             return
         }
         scope.launch {
-            // Stop is the one command that must get through: try it up to three times.
-            var stopped = false
-            repeat(STOP_ATTEMPTS) {
-                if (!stopped) {
-                    stopped = runCatching { session.stop() }
-                        .onFailure { android.util.Log.w("ofit-ble", "stop attempt failed", it) }
-                        .getOrDefault(false)
-                }
-            }
-            _message.value = if (stopped) {
-                "Stopped."
+            if (isConnectedFtms) {
+                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.stop()) }
+                _message.value = "Stopped."
             } else {
-                "The treadmill did not confirm the stop. Use the treadmill's own STOP button or pull the safety key."
+                var stopped = false
+                repeat(STOP_ATTEMPTS) {
+                    if (!stopped) {
+                        stopped = runCatching { session.stop() }
+                            .onFailure { android.util.Log.w("ofit-ble", "stop attempt failed", it) }
+                            .getOrDefault(false)
+                    }
+                }
+                _message.value = if (stopped) {
+                    "Stopped."
+                } else {
+                    "The treadmill did not confirm the stop. Use the treadmill's own STOP button or pull the safety key."
+                }
             }
         }
     }

@@ -15,6 +15,9 @@ enum class HudStat(val pickerLabel: String) {
     SPEED("Speed"),
     HEART_RATE("Heart rate (BPM)"),
     AVG_HEART_RATE("Avg. heart rate"),
+    CADENCE("Cadence (RPM)"),
+    POWER("Power (Watts)"),
+    RESISTANCE("Resistance"),
     ;
 
     companion object {

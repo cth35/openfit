@@ -19,6 +19,7 @@ object Ftms {
     val INDOOR_BIKE_DATA = uuid(0x2AD2)
     val TREADMILL_DATA = uuid(0x2ACD)
     val TRAINING_STATUS = uuid(0x2AD3)
+    val SUPPORTED_SPEED_RANGE = uuid(0x2AD4)
     val SUPPORTED_INCLINATION_RANGE = uuid(0x2AD5)
     val SUPPORTED_RESISTANCE_RANGE = uuid(0x2AD6)
     val SUPPORTED_POWER_RANGE = uuid(0x2AD8)
@@ -154,6 +155,13 @@ object Ftms {
 
     /** Supported Inclination Range (0x2AD5): percent, 0.1 resolution. */
     fun parseInclinationRange(bytes: ByteArray): Range? = rangeOf(bytes, 0.1)
+
+    /** Supported Speed Range (0x2AD4): km/h, 0.01 resolution. */
+    fun parseSpeedRange(bytes: ByteArray): Range? {
+        if (bytes.size < 6) return null
+        val r = Reader(bytes)
+        return Range((r.u16() ?: return null) * 0.01, (r.u16() ?: return null) * 0.01, (r.u16() ?: return null) * 0.01)
+    }
 
     private fun rangeOf(bytes: ByteArray, unit: Double): Range? {
         if (bytes.size < 6) return null

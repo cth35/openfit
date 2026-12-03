@@ -133,30 +133,54 @@ class TreadmillController(context: Context) {
         }
     }
 
+    private fun checkFtmsSpeed(kph: Double): LimitCheck {
+        if (!kph.isFinite() || kph.isNaN()) return LimitCheck.Refused(Refusal.ABOVE_SPEED_CEILING)
+        return limits.value.checkSpeed(kph)
+    }
+
+    private fun checkFtmsIncline(percent: Double): LimitCheck {
+        if (!percent.isFinite() || percent.isNaN()) return LimitCheck.Refused(Refusal.ABOVE_INCLINE_CEILING)
+        return limits.value.checkIncline(percent)
+    }
+
     private val ftmsSink = object : com.ofit.protocol.WorkoutCommandSink {
         private var paused = false
 
         override suspend fun startWorkout(speedKph: Double, inclinePercent: Double): Boolean {
             if (isConnectedFtms) {
+                val check = limits.value.check(speedKph, inclinePercent, holder.state.value.readiness)
+                if (check is LimitCheck.Refused) {
+                    _message.value = check.reason.explanation
+                    return false
+                }
                 ensureFtmsNotifications()
                 android.util.Log.i("ofit-ftms", "startWorkout: speed=$speedKph incline=$inclinePercent")
-                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.requestControl()) }
-                    .onFailure { android.util.Log.w("ofit-ftms", "requestControl failed (ignored): ${it.message}") }
+                val granted = ftmsTransport.requestControl()
+                if (!granted) {
+                    android.util.Log.w("ofit-ftms", "requestControl failed")
+                }
                 delay(150)
 
                 val startResult = runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.start()) }
                 android.util.Log.i("ofit-ftms", "start result: ${startResult.isSuccess}")
+                if (!startResult.isSuccess) return false
                 delay(300)
 
                 if (speedKph > 0.0) {
-                    runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetSpeed(speedKph)) }
-                        .onFailure { android.util.Log.w("ofit-ftms", "setTargetSpeed failed: ${it.message}") }
-                    delay(150)
+                    val checkS = checkFtmsSpeed(speedKph)
+                    if (checkS is LimitCheck.Accepted) {
+                        runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetSpeed(speedKph)) }
+                            .onFailure { android.util.Log.w("ofit-ftms", "setTargetSpeed failed: ${it.message}") }
+                        delay(150)
+                    }
                 }
 
                 if (inclinePercent != 0.0) {
-                    runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetInclination(inclinePercent)) }
-                        .onFailure { android.util.Log.w("ofit-ftms", "setTargetInclination failed: ${it.message}") }
+                    val checkI = checkFtmsIncline(inclinePercent)
+                    if (checkI is LimitCheck.Accepted) {
+                        runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetInclination(inclinePercent)) }
+                            .onFailure { android.util.Log.w("ofit-ftms", "setTargetInclination failed: ${it.message}") }
+                    }
                 }
 
                 paused = false
@@ -176,6 +200,11 @@ class TreadmillController(context: Context) {
                     if (ok) paused = true
                     return ok
                 }
+                val checkS = checkFtmsSpeed(speedKph)
+                if (checkS is LimitCheck.Refused) return false
+                val checkI = checkFtmsIncline(inclinePercent)
+                if (checkI is LimitCheck.Refused) return false
+
                 if (paused) {
                     runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.start()) }
                     delay(300)
@@ -216,7 +245,14 @@ class TreadmillController(context: Context) {
             paused = false
             return if (isConnectedFtms) {
                 android.util.Log.i("ofit-ftms", "stopWorkout")
-                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.stop()) }.isSuccess
+                var stopped = false
+                repeat(STOP_ATTEMPTS) {
+                    if (!stopped) {
+                        stopped = runCatching { ftmsTransport.sendCommand(com.ofit.protocol.Ftms.stop()).accepted }.getOrDefault(false)
+                        if (!stopped) delay(DISCOVERY_RETRY_MILLIS)
+                    }
+                }
+                stopped
             } else {
                 session.stop()
             }
@@ -622,13 +658,12 @@ class TreadmillController(context: Context) {
                         holder.update { it.copy(connectionState = ConnectionState.FAILED, isFtms = true) }
                     }
                     .onSuccess {
-                        _message.value = "Connected to ${device.name}."
+                        _message.value = "Connected to ${device.name}. Requesting control..."
                         holder.update {
                             it.copy(
-                                deviceInfo = com.ofit.protocol.DeviceInfo(),
                                 connectionState = ConnectionState.CONNECTED,
-                                readiness = MachineReadiness.ARMED,
-                                workoutMode = com.ofit.protocol.WorkoutMode.RUNNING,
+                                readiness = MachineReadiness.READ_ONLY,
+                                workoutMode = com.ofit.protocol.WorkoutMode.IDLE,
                                 isFtms = true,
                             )
                         }
@@ -640,6 +675,32 @@ class TreadmillController(context: Context) {
                             .apply()
                         TreadmillService.start(appContext)
                         ensureFtmsNotifications(forceRestart = true)
+
+                        val granted = ftmsTransport.requestControl()
+                        if (granted) {
+                            _message.value = "Connected and armed."
+                            holder.update {
+                                it.copy(
+                                    deviceInfo = com.ofit.protocol.DeviceInfo(),
+                                    readiness = MachineReadiness.ARMED,
+                                    workoutMode = com.ofit.protocol.WorkoutMode.RUNNING,
+                                )
+                            }
+                        } else {
+                            _message.value = "Connected, but the treadmill refused control."
+                        }
+
+                        val sr = ftmsTransport.speedRange.value
+                        val ir = ftmsTransport.inclinationRange.value
+                        if (sr != null || ir != null) {
+                            val current = _limits.value
+                            _limits.value = current.copy(
+                                machineMinSpeedKph = sr?.min ?: current.machineMinSpeedKph,
+                                machineMaxSpeedKph = sr?.max ?: current.machineMaxSpeedKph,
+                                machineMinInclinePercent = ir?.min ?: current.machineMinInclinePercent,
+                                machineMaxInclinePercent = ir?.max ?: current.machineMaxInclinePercent,
+                            )
+                        }
                     }
             } else {
                 runCatching { transport.connect(device.address) }
@@ -1004,15 +1065,30 @@ class TreadmillController(context: Context) {
     fun takeControl() {
         scope.launch {
             _message.value = "Unlocking the treadmill."
-            val armed = runCatching { session.enterControlMode() }
-                .getOrElse { error ->
-                    android.util.Log.i("ofit-ble", "take control failed", error)
-                    _message.value = "Could not unlock the treadmill: ${error.message}"
-                    false
+            if (isConnectedFtms) {
+                val granted = ftmsTransport.requestControl()
+                if (granted) {
+                    _message.value = null
+                    holder.update {
+                        it.copy(
+                            readiness = MachineReadiness.ARMED,
+                            deviceInfo = it.deviceInfo ?: com.ofit.protocol.DeviceInfo(),
+                        )
+                    }
+                } else {
+                    _message.value = "The treadmill refused control."
                 }
-            android.util.Log.i("ofit-ble", "take control: armed=$armed state=${holder.state.value.readiness} error=${holder.state.value.lastError}")
-            if (!armed) {
-                _message.value = holder.state.value.lastError ?: "The treadmill is not ready yet."
+            } else {
+                val armed = runCatching { session.enterControlMode() }
+                    .getOrElse { error ->
+                        android.util.Log.i("ofit-ble", "take control failed", error)
+                        _message.value = "Could not unlock the treadmill: ${error.message}"
+                        false
+                    }
+                android.util.Log.i("ofit-ble", "take control: armed=$armed state=${holder.state.value.readiness} error=${holder.state.value.lastError}")
+                if (!armed) {
+                    _message.value = holder.state.value.lastError ?: "The treadmill is not ready yet."
+                }
             }
         }
     }
@@ -1021,6 +1097,11 @@ class TreadmillController(context: Context) {
     fun setSpeed(kph: Double) {
         scope.launch {
             if (isConnectedFtms) {
+                val check = checkFtmsSpeed(kph)
+                if (check is LimitCheck.Refused) {
+                    _message.value = check.reason.explanation
+                    return@launch
+                }
                 runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetSpeed(kph)) }
                     .onSuccess { _message.value = null }
                     .onFailure { _message.value = "Command failed: ${it.message}" }
@@ -1037,6 +1118,11 @@ class TreadmillController(context: Context) {
     fun setIncline(percent: Double) {
         scope.launch {
             if (isConnectedFtms) {
+                val check = checkFtmsIncline(percent)
+                if (check is LimitCheck.Refused) {
+                    _message.value = check.reason.explanation
+                    return@launch
+                }
                 runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.setTargetInclination(percent)) }
                     .onSuccess { _message.value = null }
                     .onFailure { _message.value = "Command failed: ${it.message}" }
@@ -1054,9 +1140,14 @@ class TreadmillController(context: Context) {
     fun startWorkout(speedKph: Double, inclinePercent: Double) {
         scope.launch {
             if (isConnectedFtms) {
-                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.start()) }
-                    .onSuccess { _message.value = null }
-                    .onFailure { _message.value = "Could not start workout: ${it.message}" }
+                val check = limits.value.check(speedKph, inclinePercent, holder.state.value.readiness)
+                if (check is LimitCheck.Refused) {
+                    _message.value = check.reason.explanation
+                    return@launch
+                }
+                val ok = ftmsSink.startWorkout(speedKph, inclinePercent)
+                if (!ok) _message.value = "Could not start workout."
+                else _message.value = null
             } else {
                 val result = session.start(speedKph, inclinePercent)
                 when (result) {
@@ -1075,8 +1166,18 @@ class TreadmillController(context: Context) {
         }
         scope.launch {
             if (isConnectedFtms) {
-                runCatching { ftmsTransport.write(com.ofit.protocol.Ftms.stop()) }
-                _message.value = "Stopped."
+                var stopped = false
+                repeat(STOP_ATTEMPTS) {
+                    if (!stopped) {
+                        stopped = runCatching { ftmsTransport.sendCommand(com.ofit.protocol.Ftms.stop()).accepted }.getOrDefault(false)
+                        if (!stopped) delay(DISCOVERY_RETRY_MILLIS)
+                    }
+                }
+                _message.value = if (stopped) {
+                    "Stopped."
+                } else {
+                    "The treadmill did not confirm the stop. Use the treadmill's own STOP button or pull the safety key."
+                }
             } else {
                 var stopped = false
                 repeat(STOP_ATTEMPTS) {

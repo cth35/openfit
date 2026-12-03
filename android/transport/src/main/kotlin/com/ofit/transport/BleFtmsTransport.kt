@@ -16,20 +16,26 @@ import com.ofit.protocol.ConnectionState
 import com.ofit.protocol.Ftms
 import com.ofit.protocol.Transport
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
- * The Bluetooth Low Energy FTMS (Fitness Machine Service, 0x1826) implementation
- * of the protocol library's transport contract.
+ * FTMS (0x1826) transport for a treadmill.
+ *
+ * Only Treadmill Data (0x2ACD) is subscribed for telemetry. The Indoor Bike Data stream is not
+ * handled here, so a bike will be refused at connect time instead of having its bytes mixed up.
+ *
+ * Commands go through [sendCommand]: one at a time, each one waits for its write confirmation and
+ * for the machine's indication on the control point (0x2AD9) before returning.
  */
 class BleFtmsTransport(private val context: Context) : Transport {
 
@@ -39,60 +45,109 @@ class BleFtmsTransport(private val context: Context) : Transport {
         extraBufferCapacity = 64,
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
+    private val _responses = MutableSharedFlow<Ftms.Response>(
+        replay = 0,
+        extraBufferCapacity = 16,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
     private val _errors = MutableSharedFlow<String>(extraBufferCapacity = 8)
 
     /** The link state. */
     override val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
 
-    /** Frames arriving from the machine. */
+    /** Treadmill Data (0x2ACD) notifications only. */
     override val notifications: Flow<ByteArray> = _notifications.asSharedFlow()
+
+    /** Control point answers that no command was waiting for. Kept for diagnosis. */
+    val responses: Flow<Ftms.Response> = _responses.asSharedFlow()
 
     /** Link errors worth showing to the user. */
     val errors: Flow<String> = _errors.asSharedFlow()
 
+    private val _speedRange = MutableStateFlow<Ftms.Range?>(null)
+    private val _inclinationRange = MutableStateFlow<Ftms.Range?>(null)
+
+    val speedRange: StateFlow<Ftms.Range?> = _speedRange.asStateFlow()
+    val inclinationRange: StateFlow<Ftms.Range?> = _inclinationRange.asStateFlow()
+
     private var gatt: BluetoothGatt? = null
-    private var controlPointCharacteristic: BluetoothGattCharacteristic? = null
-    private var connected = CompletableDeferred<Unit>()
-    private var servicesReady = CompletableDeferred<Unit>()
+    private var controlPoint: BluetoothGattCharacteristic? = null
+    private var treadmillData: BluetoothGattCharacteristic? = null
+
+    private var linked = CompletableDeferred<Unit>()
+    private var ready = CompletableDeferred<Unit>()
+    private var unlinked: CompletableDeferred<Unit>? = null
+    @Volatile private var readDone: CompletableDeferred<ByteArray?>? = null
+    private val subscriptions = ArrayDeque<Pair<BluetoothGattCharacteristic, ByteArray>>()
+
+    // The GATT stack takes one operation at a time, and each command's answer belongs to that command.
+    private val commandLock = Mutex()
+    @Volatile private var writeDone: CompletableDeferred<Int>? = null
+    @Volatile private var answer: CompletableDeferred<Ftms.Response>? = null
 
     /**
-     * Connect to an FTMS device and wait for its service and control point to be ready.
+     * Connect to an FTMS treadmill and wait until its telemetry and control point are subscribed.
+     *
+     * This does not take control of the machine. Call [requestControl] and check its result before
+     * reporting the treadmill as armed.
      */
     @SuppressLint("MissingPermission")
     suspend fun connect(address: String) {
+        if (_connectionState.value == ConnectionState.CONNECTED) disconnect()
         _connectionState.value = ConnectionState.CONNECTING
-        connected = CompletableDeferred()
-        servicesReady = CompletableDeferred()
+        linked = CompletableDeferred()
+        ready = CompletableDeferred()
+        _speedRange.value = null
+        _inclinationRange.value = null
 
-        val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-        val adapter = manager?.adapter ?: run {
+        val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+        if (adapter == null) {
             _connectionState.value = ConnectionState.FAILED
             error("this device has no Bluetooth adapter")
         }
         val device: BluetoothDevice = adapter.getRemoteDevice(address)
-
         gatt = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
 
-        try {
-            connected.await()
-        } catch (error: IllegalStateException) {
-            runCatching { gatt?.close() }
-            gatt = null
+        val linkedOk = withTimeoutOrNull(CONNECT_TIMEOUT_MILLIS) { runCatching { linked.await() }.isSuccess } ?: false
+        val readyOk = linkedOk &&
+                (withTimeoutOrNull(READY_TIMEOUT_MILLIS) { runCatching { ready.await() }.isSuccess } ?: false)
+        if (!readyOk) {
+            closeGatt()
             _connectionState.value = ConnectionState.FAILED
-            throw error
-        }
-        withTimeoutOrNull(READY_TIMEOUT_MILLIS) { servicesReady.await() }
-        delay(NOTIFY_SETTLE_MILLIS)
-        if (_connectionState.value == ConnectionState.DISCONNECTED || controlPointCharacteristic == null) {
-            runCatching { gatt?.close() }
-            gatt = null
-            _connectionState.value = ConnectionState.FAILED
-            error("the FTMS service or control point did not come up")
+            error("the FTMS treadmill did not come up")
         }
         _connectionState.value = ConnectionState.CONNECTED
+        runCatching { readRanges() }
+    }
 
-        // Automatically request control upon successful connection
-        runCatching { write(Ftms.requestControl()) }
+    @SuppressLint("MissingPermission")
+    suspend fun readRanges() {
+        val g = gatt ?: return
+        val service = g.getService(UUID.fromString(Ftms.SERVICE)) ?: return
+        val speedChar = service.getCharacteristic(UUID.fromString(Ftms.SUPPORTED_SPEED_RANGE))
+        if (speedChar != null) {
+            val bytes = readCharacteristicSync(g, speedChar)
+            if (bytes != null) _speedRange.value = Ftms.parseSpeedRange(bytes)
+        }
+        val inclineChar = service.getCharacteristic(UUID.fromString(Ftms.SUPPORTED_INCLINATION_RANGE))
+        if (inclineChar != null) {
+            val bytes = readCharacteristicSync(g, inclineChar)
+            if (bytes != null) _inclinationRange.value = Ftms.parseInclinationRange(bytes)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun readCharacteristicSync(g: BluetoothGatt, c: BluetoothGattCharacteristic): ByteArray? {
+        val deferred = CompletableDeferred<ByteArray?>()
+        readDone = deferred
+        return try {
+            val success = g.readCharacteristic(c)
+            if (!success) null else withTimeoutOrNull(2000L) { deferred.await() }
+        } catch (_: Exception) {
+            null
+        } finally {
+            readDone = null
+        }
     }
 
     /** The transport contract's parameterless connect is not usable without an address. */
@@ -100,149 +155,273 @@ class BleFtmsTransport(private val context: Context) : Transport {
         error("use connect(address) with a scanned FTMS device")
     }
 
-    /** Close the link. */
+    /**
+     * Close the link. Stops the belt first if connected, disconnects GATT, waits for STATE_DISCONNECTED,
+     * and then closes GATT cleanly.
+     */
     @SuppressLint("MissingPermission")
     override suspend fun disconnect() {
+        val g = gatt
+        if (g == null || _connectionState.value == ConnectionState.DISCONNECTED) {
+            closeGatt()
+            _connectionState.value = ConnectionState.DISCONNECTED
+            return
+        }
+        if (_connectionState.value == ConnectionState.CONNECTED) {
+            runCatching { sendCommand(Ftms.stop()) }
+        }
         _connectionState.value = ConnectionState.DISCONNECTING
-        gatt?.close()
-        gatt = null
-        controlPointCharacteristic = null
+        val gone = CompletableDeferred<Unit>()
+        unlinked = gone
+        runCatching { g.disconnect() }
+        withTimeoutOrNull(DISCONNECT_TIMEOUT_MILLIS) { runCatching { gone.await() } }
+        closeGatt()
+        unlinked = null
         _connectionState.value = ConnectionState.DISCONNECTED
     }
 
-    /**
-     * Send a control point command payload to the FTMS machine.
-     */
-    @SuppressLint("MissingPermission")
+    /** Send one control point command. Fails if the machine refuses it. */
     override suspend fun write(payload: ByteArray) {
-        val characteristic = controlPointCharacteristic ?: error("FTMS control point is not ready")
-        val gatt = this.gatt ?: error("not connected")
-
-        Log.i(TAG, "FTMS write -> ${hex(payload)}")
-        val success = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeCharacteristic(
-                characteristic,
-                payload,
-                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-            ) == BluetoothStatusCodes.SUCCESS
-        } else {
-            characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            characteristic.value = payload
-            gatt.writeCharacteristic(characteristic)
+        val response = sendCommand(payload)
+        check(response.accepted) {
+            "the treadmill refused command 0x%02x (%s)".format(response.command, response.result)
         }
-        if (!success) {
-            _errors.tryEmit("The FTMS machine did not accept the command.")
-            error("the FTMS machine did not accept the command")
-        }
-        delay(WRITE_SETTLE_MILLIS)
     }
 
-    private fun hex(b: ByteArray?): String = b?.joinToString("") { "%02x".format(it) } ?: "null"
+    /** Take control of the machine. Returns false if it refuses or does not answer. */
+    suspend fun requestControl(): Boolean =
+        runCatching { sendCommand(Ftms.requestControl()).accepted }.getOrDefault(false)
+
+    /**
+     * Send one control point command and wait for the machine's answer to it.
+     *
+     * Commands are serialised: a second call waits for the first to finish.
+     */
+    suspend fun sendCommand(payload: ByteArray): Ftms.Response = commandLock.withLock {
+        require(payload.isNotEmpty() && payload.size <= MAX_COMMAND_BYTES) {
+            "a command must be 1 to $MAX_COMMAND_BYTES bytes"
+        }
+        check(_connectionState.value == ConnectionState.CONNECTED) { "not connected" }
+        val characteristic = controlPoint ?: error("the FTMS control point is not ready")
+        val g = gatt ?: error("not connected")
+        val opcode = payload[0].toInt() and 0xFF
+
+        val wrote = CompletableDeferred<Int>()
+        val replied = CompletableDeferred<Ftms.Response>()
+        writeDone = wrote
+        answer = replied
+        try {
+            Log.i(TAG, "FTMS write -> ${hex(payload)}")
+            if (!startWrite(g, characteristic, payload)) {
+                _errors.tryEmit("The FTMS machine did not accept the command.")
+                error("the machine did not accept the command 0x%02x".format(opcode))
+            }
+            val status = withTimeoutOrNull(WRITE_TIMEOUT_MILLIS) { wrote.await() }
+                ?: error("no write confirmation for command 0x%02x".format(opcode))
+            check(status == BluetoothGatt.GATT_SUCCESS) { "write failed (status $status)" }
+
+            val response = withTimeoutOrNull(RESPONSE_TIMEOUT_MILLIS) { replied.await() }
+                ?: error("no answer to command 0x%02x".format(opcode))
+            check(response.command == opcode) { "answer does not match command 0x%02x".format(opcode) }
+            response
+        } finally {
+            writeDone = null
+            answer = null
+        }
+    }
+
+    private fun closeGatt() {
+        runCatching { gatt?.close() }
+        gatt = null
+        controlPoint = null
+        treadmillData = null
+        subscriptions.clear()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, payload: ByteArray): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeCharacteristic(c, payload, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
+                    BluetoothStatusCodes.SUCCESS
+        } else {
+            legacyWrite(g, c, payload)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun legacyWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, payload: ByteArray): Boolean {
+        c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        c.value = payload
+        return g.writeCharacteristic(c)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun writeCccd(g: BluetoothGatt, d: BluetoothGattDescriptor, value: ByteArray): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(d, value) == BluetoothStatusCodes.SUCCESS
+        } else {
+            legacyWriteCccd(g, d, value)
+        }
+
+    @Suppress("DEPRECATION")
+    private fun legacyWriteCccd(g: BluetoothGatt, d: BluetoothGattDescriptor, value: ByteArray): Boolean {
+        d.value = value
+        return g.writeDescriptor(d)
+    }
+
+    /** Subscribe one characteristic at a time. Each CCCD write must finish before the next starts. */
+    @SuppressLint("MissingPermission")
+    private fun writeNextSubscription(g: BluetoothGatt) {
+        val (characteristic, value) = subscriptions.removeFirstOrNull() ?: run {
+            ready.complete(Unit)
+            return
+        }
+        g.setCharacteristicNotification(characteristic, true)
+        val cccd = characteristic.getDescriptor(UUID.fromString(CCC_DESCRIPTOR_UUID))
+        if (cccd == null || !writeCccd(g, cccd, value)) {
+            ready.completeExceptionally(
+                IllegalStateException("could not enable notifications on ${characteristic.uuid}"),
+            )
+        }
+    }
+
+    private fun route(uuid: UUID, value: ByteArray) {
+        when (uuid) {
+            treadmillData?.uuid -> {
+                Log.d(TAG, "FTMS notify <- ${hex(value)}")
+                _notifications.tryEmit(value)
+            }
+            controlPoint?.uuid -> handleAnswer(value)
+            else -> Log.w(TAG, "FTMS bytes from unexpected characteristic $uuid")
+        }
+    }
+
+    private fun handleAnswer(value: ByteArray) {
+        Log.i(TAG, "FTMS answer <- ${hex(value)}")
+        val response = Ftms.parseResponse(value) ?: return
+        val waiting = answer
+        if (waiting != null && !waiting.isCompleted) {
+            waiting.complete(response)
+        } else {
+            _responses.tryEmit(response)
+        }
+    }
 
     private val callback = object : BluetoothGattCallback() {
 
-        @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             Log.i(TAG, "FTMS connection state: status=$status newState=$newState")
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    if (!connected.isCompleted) connected.complete(Unit)
+                    linked.complete(Unit)
                     g.discoverServices()
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     _connectionState.value = ConnectionState.DISCONNECTED
-                    if (!connected.isCompleted) {
-                        connected.completeExceptionally(
-                            IllegalStateException("the FTMS device did not answer (Bluetooth status $status)"),
-                        )
-                    }
-                    if (!servicesReady.isCompleted) servicesReady.complete(Unit)
+                    val lost = IllegalStateException("the FTMS device disconnected (status $status)")
+                    linked.completeExceptionally(lost)
+                    ready.completeExceptionally(lost)
+                    answer?.completeExceptionally(lost)
+                    writeDone?.completeExceptionally(lost)
+                    unlinked?.complete(Unit)
                 }
             }
         }
 
-        @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             Log.i(TAG, "FTMS services discovered: status=$status")
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                _errors.tryEmit("FTMS Bluetooth services could not be read.")
-                if (!servicesReady.isCompleted) servicesReady.complete(Unit)
+                ready.completeExceptionally(IllegalStateException("services could not be read (status $status)"))
                 return
             }
-
             val service = g.getService(UUID.fromString(Ftms.SERVICE))
             if (service == null) {
-                _errors.tryEmit("This device does not support FTMS (0x1826).")
-                if (!servicesReady.isCompleted) servicesReady.complete(Unit)
+                ready.completeExceptionally(IllegalStateException("this device does not support FTMS (0x1826)"))
+                return
+            }
+            val tm = service.getCharacteristic(UUID.fromString(Ftms.TREADMILL_DATA))
+            val cp = service.getCharacteristic(UUID.fromString(Ftms.CONTROL_POINT))
+            if (tm == null || cp == null) {
+                ready.completeExceptionally(
+                    IllegalStateException("this FTMS device has no treadmill data or control point"),
+                )
+                return
+            }
+            if ((cp.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE or
+                        BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) == 0
+            ) {
+                ready.completeExceptionally(IllegalStateException("the control point cannot be written"))
                 return
             }
 
-            controlPointCharacteristic = service.getCharacteristic(UUID.fromString(Ftms.CONTROL_POINT))
-            val bikeDataChar = service.getCharacteristic(UUID.fromString(Ftms.INDOOR_BIKE_DATA))
-            val treadmillDataChar = service.getCharacteristic(UUID.fromString(Ftms.TREADMILL_DATA))
-
-            bikeDataChar?.let { enableNotifications(g, it) }
-            treadmillDataChar?.let { enableNotifications(g, it) }
-
-            if (!servicesReady.isCompleted) servicesReady.complete(Unit)
+            controlPoint = cp
+            treadmillData = tm
+            subscriptions.clear()
+            subscriptions.addLast(tm to BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+            val cpValue = if ((cp.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
+                BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+            } else {
+                BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            }
+            subscriptions.addLast(cp to cpValue)
+            writeNextSubscription(g)
         }
 
-        override fun onDescriptorWrite(
+        override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            Log.i(TAG, "FTMS descriptor write: ${descriptor.characteristic.uuid} status=$status")
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                ready.completeExceptionally(IllegalStateException("could not subscribe (status $status)"))
+                return
+            }
+            writeNextSubscription(g)
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            writeDone?.complete(status)
+        }
+
+        override fun onCharacteristicRead(
             g: BluetoothGatt,
-            descriptor: BluetoothGattDescriptor,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
             status: Int,
         ) {
-            Log.i(TAG, "FTMS descriptor write: ${descriptor.uuid} status=$status")
+            readDone?.complete(if (status == BluetoothGatt.GATT_SUCCESS) value else null)
         }
 
-        @SuppressLint("MissingPermission")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            readDone?.complete(if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value else null)
+        }
+
         override fun onCharacteristicChanged(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            Log.i(TAG, "FTMS notify <- ${hex(value)}")
-            _notifications.tryEmit(value)
+            route(characteristic.uuid, value)
         }
 
         @Suppress("DEPRECATION")
-        override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-        ) {
-            characteristic.value?.let {
-                Log.i(TAG, "FTMS notify <- ${hex(it)}")
-                _notifications.tryEmit(it)
-            }
+        override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
+            characteristic.value?.let { route(characteristic.uuid, it) }
         }
     }
 
-    @SuppressLint("MissingPermission")
-    private fun enableNotifications(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.setCharacteristicNotification(characteristic, true)
-        } else {
-            @Suppress("DEPRECATION")
-            g.setCharacteristicNotification(characteristic, true)
-        }
-
-        val cccd = characteristic.getDescriptor(UUID.fromString(CCC_DESCRIPTOR_UUID)) ?: return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-        } else {
-            @Suppress("DEPRECATION")
-            cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-            @Suppress("DEPRECATION")
-            g.writeDescriptor(cccd)
-        }
-    }
+    private fun hex(b: ByteArray?): String = b?.joinToString("") { "%02x".format(it) } ?: "null"
 
     companion object {
         const val CCC_DESCRIPTOR_UUID = "00002902-0000-1000-8000-00805f9b34fb"
-        const val WRITE_SETTLE_MILLIS = 150L
+        const val MAX_COMMAND_BYTES = 20
+        const val CONNECT_TIMEOUT_MILLIS = 15_000L
         const val READY_TIMEOUT_MILLIS = 5_000L
-        const val NOTIFY_SETTLE_MILLIS = 200L
+        const val WRITE_TIMEOUT_MILLIS = 2_000L
+        const val RESPONSE_TIMEOUT_MILLIS = 3_000L
+        const val DISCONNECT_TIMEOUT_MILLIS = 3_000L
     }
 }
 
